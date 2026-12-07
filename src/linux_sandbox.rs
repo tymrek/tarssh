@@ -63,6 +63,7 @@ fn allowed() -> Vec<i64> {
         libc::SYS_clock_gettime,
         libc::SYS_clock_nanosleep,
         libc::SYS_nanosleep,
+        libc::SYS_restart_syscall,
         libc::SYS_sched_yield,
         libc::SYS_getrandom,
         libc::SYS_getpid,

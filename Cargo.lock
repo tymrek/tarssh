@@ -636,7 +636,6 @@ dependencies = [
  "env_logger",
  "exitcode",
  "futures",
- "futures-util",
  "landlock",
  "libc",
  "log",

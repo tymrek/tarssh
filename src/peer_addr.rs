@@ -1,24 +1,23 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-/// A compact representation of an IP and port pair
+/// A compact representation of an IP and port pair (18 bytes, alignment 2, no packing needed).
 #[derive(Debug, Clone, Copy)]
-#[repr(packed(2))]
 pub struct PeerAddr {
-    ip: u128,
     port: u16,
+    ip: [u8; 16],
 }
 
 impl From<&SocketAddr> for PeerAddr {
     fn from(peer: &SocketAddr) -> Self {
         let ip = match peer.ip() {
-            IpAddr::V4(v4) => v4.to_ipv6_mapped().into(),
-            IpAddr::V6(v6) => v6.into(),
+            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            IpAddr::V6(v6) => v6.octets(),
         };
 
         Self {
-            ip,
             port: peer.port(),
+            ip,
         }
     }
 }
@@ -69,5 +68,15 @@ mod tests {
             let addr: SocketAddr = s.parse().unwrap();
             assert_eq!(SocketAddr::from(PeerAddr::from(addr)), addr);
         }
+        // Dual-stack IPv4-mapped IPv6 addresses normalize cleanly to IPv4.
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:2222".parse().unwrap();
+        let expected: SocketAddr = "192.0.2.1:2222".parse().unwrap();
+        assert_eq!(SocketAddr::from(PeerAddr::from(mapped)), expected);
+    }
+
+    #[test]
+    fn compact_layout_without_packed() {
+        assert_eq!(std::mem::size_of::<PeerAddr>(), 18);
+        assert_eq!(std::mem::align_of::<PeerAddr>(), 2);
     }
 }

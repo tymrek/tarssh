@@ -1,21 +1,25 @@
-.Dd December 14, 2020
-.Dt CHECKRESTART 1
+.Dd December 6, 2026
+.Dt TARSSH 1
 .Os
 .Sh NAME
 .Nm tarssh
 .Nd an SSH tarpit
 .Sh SYNOPSIS
 .Nm
+.Op Fl -banner Ar mode
 .Op Fl c | -max-clients Ar limit
 .Op Fl -chroot Ar directory
-.Op Fl d | -delay Ar seconds
+.Op Fl d | -delay Ar seconds | Fl -delay-ms Ar milliseconds
 .Op Fl -disable-log-ident
 .Op Fl -disable-log-level
-.Op Fl -disable-log-timestamp
+.Op Fl -disable-log-timestamps
 .Op Fl g | -group Ar group
 .Op Fl h | -help
 .Op Fl l | -listen Ar address
-.Op Fl t | -timeout seconds
+.Op Fl -linux-sandbox Ar mode
+.Op Fl -log-format Ar format
+.Op Fl -max-line-length Ar bytes
+.Op Fl t | -timeout Ar seconds
 .Op Fl u | -user Ar user
 .Op Fl V | -version
 .Op Fl v | -verbose
@@ -26,30 +30,65 @@ SSH server, with the intention of trapping unwelcome clients in an endless loop.
 .Pp
 The following options are available:
 .Bl -tag -width indent
+.It Fl -banner Ar mode
+Banner mode:
+.Cm yon
+(default, fixed Yon Yonson poem) or
+.Cm random
+(Endlessh-style random printable ASCII lines).
 .It Fl -chroot Ar directory
 .Xr chroot 2
-to the specificed directory on startup.
+to the specified directory on startup.
 This option requires root privileges.
 Note
 .Nm
 also supports automatic sandboxing using system-specific mechanisms such as
 .Xr capsicum 4
+or Linux Landlock and seccomp-bpf,
 which may also revoke arbitrary filesystem access.
 .It Fl d | -delay Ar seconds
 Delay each
 .Xr write 2
-by this many seconds.
+by this many seconds (default 10).
 Each write attempts to send a single line of text.
+Conflicts with
+.Fl -delay-ms .
+.It Fl -delay-ms Ar milliseconds
+Delay each
+.Xr write 2
+by this many milliseconds (valid range 100..=600000).
+Conflicts with
+.Fl d | -delay .
 .It Fl -disable-log-ident
 .It Fl -disable-log-level
-.It Fl -disable-log-timestamp
+.It Fl -disable-log-timestamps
 Suppress portions of log output.
 .It Fl g | -group Ar group
 Switch to the specified group name or gid after binding listen sockets.
 .It Fl l | -listen Ar address
 Listen on the specified sockets.
-Takes multiple arguments and may be provided
-more than once.
+May be provided more than once.
+Ignored when listening sockets are passed via systemd socket activation
+.Pq Ev LISTEN_PID / Ev LISTEN_FDS .
+.It Fl -linux-sandbox Ar mode
+Linux Landlock and seccomp-bpf sandbox mode:
+.Cm strict
+(default),
+.Cm log ,
+or
+.Cm off .
+.It Fl -log-format Ar format
+Log output format:
+.Cm text
+(default) or
+.Cm kv
+(Endlessh-style
+.Li key=value
+lines).
+.It Fl -max-line-length Ar bytes
+Maximum line length in bytes including CRLF (valid range 3..=255, default 32),
+used only with
+.Fl -banner Cm random .
 .It Fl c | -max-clients Ar limit
 Limit connections to this many concurrent clients.
 .It Fl t | -timeout Ar seconds
@@ -68,8 +107,14 @@ No verbose flag logs only errors.
 .Pp
 All of these options can be set by the provided
 .Xr rc 8
-script for supported platforms.
-See %%PREFIX%%/etc/rc.d/tarssh for details.
+script or systemd units for supported platforms.
+Sending
+.Dv SIGINFO ,
+.Dv SIGHUP ,
+or
+.Dv SIGUSR1
+logs a statistics summary line.
+See %%PREFIX%%/etc/rc.d/tarssh for FreeBSD rc details.
 .Sh SEE ALSO
 .Xr chroot 2 ,
 .Xr rc.conf 5 ,

@@ -55,13 +55,17 @@ min = history.first
 max = history.last
 med = history[history.length / 2]
 avg = history.sum.to_f / history.length
-stddev = Math.sqrt(history.sum { |i| (i - avg) ** 2 } / (history.length - 1).to_f)
+stddev = if history.length > 1
+           Math.sqrt(history.sum { |i| (i - avg) ** 2 } / (history.length - 1).to_f)
+         else
+           0.0
+         end
 
-puts "Uptime: %s" % ft((now - startup))
+puts "Uptime: %s" % (startup ? ft((now - startup)) : "unknown")
 puts "Current Clients: #{clients.size} of #{history.size} total"
 puts("Connect Times: %s - %s, median %s, avg %s, stddev %s" % [ft(min), ft(max), ft(med), ft(avg), ft(stddev)])
 
-log_history = history.group_by {|time| Math.log2(time).ceil }
+log_history = history.group_by {|time| time > 0 ? Math.log2(time).ceil : 0 }
 
 puts "Breakdown:"
 log_history.keys.sort.each do |k|
@@ -69,13 +73,15 @@ log_history.keys.sort.each do |k|
   puts("%16s: %d" % ["#{ft(a)} - #{ft(b)}", log_history[k].size])
 end
 
-puts
-puts "Current clients:"
-max = clients.keys.map(&:length).max
-ts = clients.values.map(&:to_s).map(&:length).max
+unless clients.empty?
+  puts
+  puts "Current clients:"
+  max = [clients.keys.map(&:length).max, "Peer".length].max
+  ts = [clients.values.map(&:to_s).map(&:length).max, "Timestamp".length].max
 
-puts("%#{max}s | %#{ts}s | %s" % ["Peer", "Timestamp", "Connection time"])
-clients.each do |client, timestamp|
-  puts("%#{max}s | %s | %s" % [client, timestamp, ft(now - timestamp)])
+  puts("%#{max}s | %#{ts}s | %s" % ["Peer", "Timestamp", "Connection time"])
+  clients.each do |client, timestamp|
+    puts("%#{max}s | %s | %s" % [client, timestamp, ft(now - timestamp)])
+  end
 end
 

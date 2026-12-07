@@ -15,8 +15,6 @@ mod elapsed;
 mod linux_sandbox;
 mod peer_addr;
 mod random_banner;
-#[cfg(test)]
-mod retain_unordered;
 
 use crate::elapsed::Elapsed;
 use crate::peer_addr::PeerAddr;
@@ -234,7 +232,6 @@ struct Config {
     linux_sandbox: linux_sandbox::Mode,
     #[cfg(all(unix, feature = "drop_privs"))]
     #[command(flatten)]
-    #[cfg(all(unix, feature = "drop_privs"))]
     privdrop: PrivDropConfig,
 }
 
@@ -268,7 +265,7 @@ struct Connection {
     local: PeerAddr,            // 18b, listener/socket local addr
     start: Elapsed,             // 4b, a decisecond duration since the daemon epoch, down from 16b
     bytes: u64,                 // 8b, bytes written
-    failed: u16,                // 2b, writes failed on WOULDBLOCK
+    failed: u32,                // 4b, writes failed on WOULDBLOCK
     next_due: TokioInstant,     // next scheduled write time
     pending: Option<Box<[u8]>>, // unsent remainder of a partial random-banner write
 }
@@ -304,22 +301,43 @@ async fn listen_socket(addr: SocketAddr) -> std::io::Result<TcpListenerStream> {
     sock.listen(1024).map(TcpListenerStream::new)
 }
 
+/// Parse systemd `LISTEN_PID` / `LISTEN_FDS` values into the raw fd range
+/// `3..3+n`, rejecting mismatched PIDs, non-positive counts, and integer overflow.
+#[cfg(any(unix, test))]
+fn parse_listen_fds(
+    pid_str: Option<&str>,
+    fds_str: Option<&str>,
+    my_pid: u32,
+) -> Option<std::ops::Range<i32>> {
+    let pid: u32 = pid_str?.parse().ok()?;
+    let n: i32 = fds_str?.parse().ok()?;
+    if pid != my_pid || n < 1 {
+        return None;
+    }
+    let end = 3i32.checked_add(n)?;
+    Some(3..end)
+}
+
+fn write_timed_out(delay: Duration, failed: u32, timeout: Duration) -> bool {
+    delay.saturating_mul(failed) >= timeout
+}
+
 /// systemd socket activation (sd_listen_fds): if systemd passed us listening
 /// sockets, use them instead of binding, so tarssh never needs privilege to
 /// listen on port 22. Returns None when not socket-activated.
 #[cfg(unix)]
 fn activated_listeners(log_format: LogFormat) -> Option<Vec<TcpListenerStream>> {
     use std::os::unix::io::FromRawFd;
-    let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
-    let n: i32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
-    std::env::remove_var("LISTEN_PID");
-    std::env::remove_var("LISTEN_FDS");
-    std::env::remove_var("LISTEN_FDNAMES");
-    if pid != std::process::id() || n < 1 {
-        return None;
+    let pid_var = std::env::var("LISTEN_PID").ok();
+    let fds_var = std::env::var("LISTEN_FDS").ok();
+    if pid_var.is_some() || fds_var.is_some() {
+        std::env::remove_var("LISTEN_PID");
+        std::env::remove_var("LISTEN_FDS");
+        std::env::remove_var("LISTEN_FDNAMES");
     }
+    let fds = parse_listen_fds(pid_var.as_deref(), fds_var.as_deref(), std::process::id())?;
     let mut out = Vec::new();
-    for fd in 3..3 + n {
+    for fd in fds {
         // SAFETY: systemd hands us these descriptors (SD_LISTEN_FDS_START = 3)
         // and nothing else in this process owns them.
         let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
@@ -360,14 +378,18 @@ async fn main() {
     let max_line_length = opt.max_line_length;
     let log_format = opt.log_format;
     let log_level = match opt.verbose {
-        0 => LevelFilter::Off,
+        0 => LevelFilter::Error,
         1 => LevelFilter::Info,
         2 => LevelFilter::Debug,
         _ => LevelFilter::Trace,
     };
 
-    env_logger::Builder::from_default_env()
-        .filter(None, log_level)
+    let mut logger = env_logger::Builder::new();
+    logger.filter_level(LevelFilter::Error).parse_default_env();
+    if opt.verbose > 0 {
+        logger.filter_level(log_level);
+    }
+    logger
         .format_timestamp(if opt.disable_log_timestamps {
             None
         } else {
@@ -576,7 +598,7 @@ async fn main() {
                     let mut connection = queue.pop_front().unwrap();
                     let write_res = match random_banner.as_mut() {
                         None => {
-                            let pos = &BANNER[connection.bytes as usize % BANNER.len()..];
+                            let pos = &BANNER[(connection.bytes % BANNER.len() as u64) as usize..];
                             let slice = &pos[..=pos
                                 .iter()
                                 .position(|b| *b == b'\n')
@@ -594,6 +616,13 @@ async fn main() {
                             )
                         }
                     };
+                    let write_res = match write_res {
+                        Ok(0) => Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "write returned zero bytes",
+                        )),
+                        other => other,
+                    };
                     let keep = match write_res {
                         Ok(n) => {
                             bytes += n as u64;
@@ -605,13 +634,10 @@ async fn main() {
                         Err(mut e) => {
                             let reason = if e.kind() == std::io::ErrorKind::WouldBlock {
                                 connection.failed = connection.failed.saturating_add(1);
-                                if delay * (connection.failed as u32) < timeout {
+                                if !write_timed_out(delay, connection.failed, timeout) {
                                     None
                                 } else {
-                                    e = std::io::Error::new(
-                                        std::io::ErrorKind::Other,
-                                        "Timed Out",
-                                    );
+                                    e = std::io::Error::other("Timed Out");
                                     Some(CloseReason::Timeout)
                                 }
                             } else {
@@ -999,5 +1025,29 @@ mod tests {
             "unexpected disconnect text: {}",
             disc6
         );
+    }
+
+    #[test]
+    fn listen_fds_parsing_rejects_overflow_and_mismatched_pid() {
+        assert_eq!(parse_listen_fds(Some("42"), Some("1"), 42), Some(3..4));
+        assert_eq!(parse_listen_fds(Some("42"), Some("3"), 42), Some(3..6));
+        assert_eq!(parse_listen_fds(Some("41"), Some("1"), 42), None);
+        assert_eq!(parse_listen_fds(Some("42"), Some("0"), 42), None);
+        assert_eq!(parse_listen_fds(Some("42"), Some("-1"), 42), None);
+        assert_eq!(
+            parse_listen_fds(Some("42"), Some(&i32::MAX.to_string()), 42),
+            None
+        );
+        assert_eq!(parse_listen_fds(None, Some("1"), 42), None);
+    }
+
+    #[test]
+    fn write_timeout_handles_low_delay_ms_and_high_timeout() {
+        let delay = Duration::from_millis(100);
+        let timeout = Duration::from_secs(10_000);
+        // Previously saturated u16::MAX (6553.5s) and could never time out.
+        assert!(!write_timed_out(delay, 99_999, timeout));
+        assert!(write_timed_out(delay, 100_000, timeout));
+        assert!(write_timed_out(delay, u32::MAX, timeout));
     }
 }
