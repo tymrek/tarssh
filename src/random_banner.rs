@@ -126,6 +126,41 @@ impl RandomBanner {
     }
 }
 
+/// Unsent remainder of a partially written random banner line.
+///
+/// Stores a single heap slice plus a byte offset so even a 1-byte TCP window
+/// allocates at most once per partial line instead of reallocating on every tick.
+#[derive(Debug)]
+pub struct PendingLine {
+    buf: Box<[u8]>,
+    offset: u8,
+}
+
+impl PendingLine {
+    fn from_slice(slice: &[u8]) -> Self {
+        debug_assert!(!slice.is_empty() && slice.len() <= usize::from(MAX_LINE_LENGTH));
+        Self {
+            buf: slice.into(),
+            offset: 0,
+        }
+    }
+
+    pub fn remaining(&self) -> &[u8] {
+        &self.buf[usize::from(self.offset)..]
+    }
+
+    /// Advance by `n` written bytes; returns `true` when the entire line is sent.
+    fn advance(&mut self, n: usize) -> bool {
+        let next = usize::from(self.offset).saturating_add(n);
+        if next >= self.buf.len() {
+            true
+        } else {
+            self.offset = next as u8;
+            false
+        }
+    }
+}
+
 /// Perform one random-banner write step for a connection.
 ///
 /// If a previous tick only partially wrote a line, the unsent remainder in
@@ -134,7 +169,7 @@ impl RandomBanner {
 /// example `"S"` from `"S\r\n"` followed by `"SH-..."`).
 pub fn write_step<W>(
     rng: &mut RandomBanner,
-    pending: &mut Option<Box<[u8]>>,
+    pending: &mut Option<PendingLine>,
     line_buf: &mut [u8; MAX_LINE_LENGTH as usize],
     max_line_length: u8,
     mut write: W,
@@ -150,7 +185,7 @@ where
 }
 
 fn write_step_with<'a, G, W>(
-    pending: &mut Option<Box<[u8]>>,
+    pending: &mut Option<PendingLine>,
     next_line: G,
     mut write: W,
 ) -> std::io::Result<usize>
@@ -158,19 +193,17 @@ where
     G: FnOnce() -> &'a [u8],
     W: FnMut(&[u8]) -> std::io::Result<usize>,
 {
-    if let Some(rem) = pending.as_deref() {
-        let n = write(rem)?;
-        if n >= rem.len() {
+    if let Some(p) = pending.as_mut() {
+        let n = write(p.remaining())?;
+        if n > 0 && p.advance(n) {
             *pending = None;
-        } else if n > 0 {
-            *pending = Some(rem[n..].into());
         }
         Ok(n)
     } else {
         let line = next_line();
         let n = write(line)?;
         if n > 0 && n < line.len() {
-            *pending = Some(line[n..].into());
+            *pending = Some(PendingLine::from_slice(&line[n..]));
         }
         Ok(n)
     }
@@ -311,7 +344,7 @@ mod tests {
         let mut rng = RandomBanner::from_seed(seed);
         let mut expected_rng = RandomBanner::from_seed(seed);
         let mut buf = [0u8; MAX_LINE_LENGTH as usize];
-        let mut pending: Option<Box<[u8]>> = None;
+        let mut pending: Option<PendingLine> = None;
         let mut received = Vec::new();
         let mut lines_completed = 0usize;
         let chunk_caps = [1usize, 2, 3, 5, 1, 7, 4, 13];
@@ -343,7 +376,7 @@ mod tests {
     fn partial_write_preserves_remainder_across_errors_and_avoids_ssh_splice() {
         // Without remainder carry, writing "S" (1 byte of "S\r\n") and dropping "\r\n"
         // before sending "SH-2.0\r\n" would splice into a line starting with "SSH-".
-        let mut pending: Option<Box<[u8]>> = None;
+        let mut pending: Option<PendingLine> = None;
         let mut received = Vec::new();
 
         // Tick 1: partial write of 1 byte ("S") from "S\r\n".
@@ -358,7 +391,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, 1);
-        assert_eq!(pending.as_deref(), Some(&b"\r\n"[..]));
+        assert_eq!(
+            pending.as_ref().map(PendingLine::remaining),
+            Some(&b"\r\n"[..])
+        );
+        let initial_ptr = pending.as_ref().unwrap().buf.as_ptr();
 
         // Tick 2: transient WouldBlock must keep the remainder intact and NOT generate a new line.
         let err = write_step_with(
@@ -374,9 +411,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(pending.as_deref(), Some(&b"\r\n"[..]));
+        assert_eq!(
+            pending.as_ref().map(PendingLine::remaining),
+            Some(&b"\r\n"[..])
+        );
 
-        // Tick 3: partial write of 1 byte ("\r") of the remainder.
+        // Tick 3: partial write of 1 byte ("\r") of the remainder — buffer must NOT reallocate.
         let n = write_step_with(
             &mut pending,
             || panic!("must not generate next line while remainder is pending"),
@@ -388,7 +428,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, 1);
-        assert_eq!(pending.as_deref(), Some(&b"\n"[..]));
+        assert_eq!(
+            pending.as_ref().map(PendingLine::remaining),
+            Some(&b"\n"[..])
+        );
+        assert_eq!(
+            pending.as_ref().unwrap().buf.as_ptr(),
+            initial_ptr,
+            "partial write must advance offset without reallocating"
+        );
 
         // Tick 4: finish "\n", clearing pending.
         let n = write_step_with(
@@ -432,7 +480,7 @@ mod tests {
             let max_len = MIN_LINE_LENGTH + (raw_max % (MAX_LINE_LENGTH - MIN_LINE_LENGTH + 1));
             let mut rng = RandomBanner::from_seed(seed);
             let mut buf = [0u8; MAX_LINE_LENGTH as usize];
-            let mut pending: Option<Box<[u8]>> = None;
+            let mut pending: Option<PendingLine> = None;
             let mut received = Vec::new();
             let steps = caps.len().clamp(16, 128);
             for i in 0..steps {

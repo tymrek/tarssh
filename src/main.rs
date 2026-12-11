@@ -7,7 +7,7 @@ use futures::stream::{self, SelectAll, StreamExt};
 use log::LevelFilter;
 use log::{debug, error, info, warn};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::time::{sleep, sleep_until, Instant as TokioInstant};
+use tokio::time::{sleep_until, Instant as TokioInstant};
 use tokio_stream::wrappers::TcpListenerStream;
 
 mod elapsed;
@@ -19,7 +19,7 @@ mod random_banner;
 use crate::elapsed::Elapsed;
 use crate::peer_addr::PeerAddr;
 use crate::random_banner::{
-    RandomBanner, DEFAULT_MAX_LINE_LENGTH, MAX_LINE_LENGTH, MIN_LINE_LENGTH,
+    PendingLine, RandomBanner, DEFAULT_MAX_LINE_LENGTH, MAX_LINE_LENGTH, MIN_LINE_LENGTH,
 };
 
 #[cfg(all(unix, not(target_os = "linux"), feature = "sandbox"))]
@@ -198,9 +198,9 @@ struct Config {
         conflicts_with = "delay"
     )]
     delay_ms: Option<u32>,
-    /// Socket write timeout
+    /// Socket write timeout in seconds
     #[arg(short = 't', long = "timeout", default_value = "30")]
-    timeout: u16,
+    timeout: std::num::NonZeroU16,
     /// Banner mode (yon: fixed poem; random: endlessh-style random lines)
     #[arg(long = "banner", value_enum, default_value = "yon")]
     banner: BannerMode,
@@ -260,14 +260,25 @@ struct PrivDropConfig {
 
 #[derive(Debug)]
 struct Connection {
-    sock: TcpStream,            // 24b
-    peer: PeerAddr,             // 18b, down from 32b
-    local: PeerAddr,            // 18b, listener/socket local addr
-    start: Elapsed,             // 4b, a decisecond duration since the daemon epoch, down from 16b
-    bytes: u64,                 // 8b, bytes written
-    failed: u32,                // 4b, writes failed on WOULDBLOCK
-    next_due: TokioInstant,     // next scheduled write time
-    pending: Option<Box<[u8]>>, // unsent remainder of a partial random-banner write
+    sock: TcpStream,              // 24b
+    peer: PeerAddr,               // 18b, down from 32b
+    local: PeerAddr,              // 18b, listener/socket local addr
+    start: Elapsed,               // 4b, a decisecond duration since the daemon epoch, down from 16b
+    bytes: u64,                   // 8b, bytes written
+    failed: u32,                  // 4b, writes failed on WOULDBLOCK
+    next_due: TokioInstant,       // next scheduled write time
+    pending: Option<PendingLine>, // unsent remainder of a partial random-banner write
+}
+
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+fn is_transient_accept_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 fn errx<M: AsRef<str>>(code: i32, message: M) -> ! {
@@ -330,6 +341,7 @@ fn activated_listeners(log_format: LogFormat) -> Option<Vec<TcpListenerStream>> 
     use std::os::unix::io::FromRawFd;
     let pid_var = std::env::var("LISTEN_PID").ok();
     let fds_var = std::env::var("LISTEN_FDS").ok();
+    // Called once on the single main thread during start-up before any tasks or sandbox.
     if pid_var.is_some() || fds_var.is_some() {
         std::env::remove_var("LISTEN_PID");
         std::env::remove_var("LISTEN_FDS");
@@ -374,7 +386,7 @@ async fn main() {
     let max_clients = u32::from(opt.max_clients) as usize;
     let delay_ms = opt.delay_ms();
     let delay = Duration::from_millis(delay_ms);
-    let timeout = Duration::from_secs(opt.timeout as u64);
+    let timeout = Duration::from_secs(u64::from(u16::from(opt.timeout)));
     let max_line_length = opt.max_line_length;
     let log_format = opt.log_format;
     let log_level = match opt.verbose {
@@ -499,12 +511,24 @@ async fn main() {
         }
     }
 
+    // Register signal handlers eagerly before applying the sandbox so signal setup
+    // never depends on post-sandbox syscalls and registration errors fail cleanly.
+    let mut signals =
+        signal_stream().unwrap_or_else(|e| errx(exitcode::OSERR, format!("signals, error: {}", e)));
+
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
     match linux_sandbox::apply(opt.linux_sandbox) {
-        Ok(summary) => match log_format {
-            LogFormat::Text => info!("sandbox, {}", summary),
-            LogFormat::Kv => debug!("SANDBOX mode={:?}", opt.linux_sandbox),
-        },
+        Ok(status) => {
+            let msg = match log_format {
+                LogFormat::Text => status.format_text(),
+                LogFormat::Kv => status.format_kv(),
+            };
+            if status.is_fully_enforced() {
+                info!("{}", msg);
+            } else {
+                warn!("{}", msg);
+            }
+        }
         Err(e) => errx(exitcode::OSERR, format!("sandbox, error: {}", e)),
     }
 
@@ -540,7 +564,7 @@ async fn main() {
     // stays sorted by `next_due` by induction: no empty slots, no busy loops,
     // and zero idle timer wakeups when no clients are connected.
     let mut queue: VecDeque<Connection> = VecDeque::new();
-    let mut signals = signal_stream();
+    let mut accept_paused_until: Option<TokioInstant> = None;
 
     loop {
         let next_due = queue.front().map(|c| c.next_due);
@@ -680,7 +704,15 @@ async fn main() {
                     }
                 }
             }
-            Some(client) = listeners.next(), if num_clients < max_clients => {
+            () = async {
+                match accept_paused_until {
+                    Some(when) => sleep_until(when).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                accept_paused_until = None;
+            }
+            Some(client) = listeners.next(), if num_clients < max_clients && accept_paused_until.is_none() => {
                 match client {
                     Ok(sock) => {
                         let peer = match sock.peer_addr() {
@@ -727,54 +759,54 @@ async fn main() {
                         }
                         queue.push_back(connection);
                     }
-                    Err(err) => match err.kind() {
-                        std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset => (),
-                        _ => {
-                            let wait = Duration::from_millis(100);
-                            warn!("accept, err: {}, wait: {:?}", err, wait);
-                            sleep(wait).await;
+                    Err(err) => {
+                        if !is_transient_accept_error(err.kind()) {
+                            warn!("accept, err: {}, wait: {:?}", err, ACCEPT_ERROR_BACKOFF);
+                            accept_paused_until = Some(TokioInstant::now() + ACCEPT_ERROR_BACKOFF);
                         }
-                    },
+                    }
                 }
             }
         }
     }
 }
 
-fn signal_stream() -> impl futures::Stream<Item = &'static str> + 'static {
+fn signal_stream() -> std::io::Result<impl futures::Stream<Item = &'static str> + 'static> {
     #[cfg(not(unix))]
     {
         let sig = async_stream::stream! {
             let _ = tokio::signal::ctrl_c().await;
             yield "INT";
         };
-        sig.boxed()
+        Ok(sig.boxed())
     }
 
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
 
-        fn unix_signal_stream(kind: SignalKind, tag: &str) -> impl futures::Stream<Item = &str> {
-            async_stream::stream! {
-                let mut sig = signal(kind).unwrap();
-
+        fn unix_signal_stream(
+            kind: SignalKind,
+            tag: &'static str,
+        ) -> std::io::Result<std::pin::Pin<Box<dyn futures::Stream<Item = &'static str> + 'static>>>
+        {
+            let mut sig = signal(kind)?;
+            Ok(async_stream::stream! {
                 while let Some(()) = sig.recv().await {
                     yield tag;
                 }
             }
+            .boxed())
         }
 
-        futures::stream::select_all(vec![
-            #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-            unix_signal_stream(SignalKind::info(), "INFO").boxed(),
-            unix_signal_stream(SignalKind::hangup(), "HUP").boxed(),
-            unix_signal_stream(SignalKind::user_defined1(), "USR1").boxed(),
-            unix_signal_stream(SignalKind::terminate(), "TERM").boxed(),
-            unix_signal_stream(SignalKind::interrupt(), "INT").boxed(),
-        ])
+        let mut streams = Vec::with_capacity(5);
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        streams.push(unix_signal_stream(SignalKind::info(), "INFO")?);
+        streams.push(unix_signal_stream(SignalKind::hangup(), "HUP")?);
+        streams.push(unix_signal_stream(SignalKind::user_defined1(), "USR1")?);
+        streams.push(unix_signal_stream(SignalKind::terminate(), "TERM")?);
+        streams.push(unix_signal_stream(SignalKind::interrupt(), "INT")?);
+        Ok(futures::stream::select_all(streams))
     }
 }
 
@@ -1049,5 +1081,81 @@ mod tests {
         assert!(!write_timed_out(delay, 99_999, timeout));
         assert!(write_timed_out(delay, 100_000, timeout));
         assert!(write_timed_out(delay, u32::MAX, timeout));
+    }
+
+    #[test]
+    fn cli_timeout_rejects_zero() {
+        let def = Config::try_parse_from(["tarssh"]).unwrap();
+        assert_eq!(u16::from(def.timeout), 30);
+
+        let one = Config::try_parse_from(["tarssh", "-t", "1"]).unwrap();
+        assert_eq!(u16::from(one.timeout), 1);
+
+        assert!(Config::try_parse_from(["tarssh", "-t", "0"]).is_err());
+        assert!(Config::try_parse_from(["tarssh", "--timeout", "0"]).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    #[test]
+    fn sandbox_kv_line_parses_cleanly() {
+        let full = linux_sandbox::Status {
+            mode: linux_sandbox::Mode::Strict,
+            landlock: linux_sandbox::LandlockStatus::FullyEnforced,
+            seccomp: "kill",
+        };
+        let line = full.format_kv();
+        let (ev, m) = parse_kv_line(&line);
+        assert_eq!(ev, "SANDBOX");
+        assert_eq!(m["mode"], "strict");
+        assert_eq!(m["landlock"], "FullyEnforced");
+        assert_eq!(m["seccomp"], "kill");
+    }
+
+    #[test]
+    fn accept_error_classification_and_nonblocking_backoff() {
+        assert!(is_transient_accept_error(
+            std::io::ErrorKind::ConnectionRefused
+        ));
+        assert!(is_transient_accept_error(
+            std::io::ErrorKind::ConnectionAborted
+        ));
+        assert!(is_transient_accept_error(
+            std::io::ErrorKind::ConnectionReset
+        ));
+        // EMFILE / ENFILE map to Other or WouldBlock/OutOfMemory; must trigger backoff, not tight spin.
+        assert!(!is_transient_accept_error(std::io::ErrorKind::Other));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // While accepts are paused for 100 ms, a 15 ms client write timer still fires promptly.
+            let start = TokioInstant::now();
+            let mut accept_paused_until = Some(start + ACCEPT_ERROR_BACKOFF);
+            let due = start + Duration::from_millis(15);
+            let mut write_fired = false;
+
+            while accept_paused_until.is_some() {
+                tokio::select! {
+                    () = sleep_until(due), if !write_fired => {
+                        write_fired = true;
+                        assert!(
+                            start.elapsed() < ACCEPT_ERROR_BACKOFF,
+                            "write timer was blocked by accept backoff"
+                        );
+                    }
+                    () = async {
+                        match accept_paused_until {
+                            Some(when) => sleep_until(when).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        accept_paused_until = None;
+                    }
+                }
+            }
+            assert!(write_fired);
+        });
     }
 }

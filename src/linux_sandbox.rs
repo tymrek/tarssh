@@ -3,20 +3,24 @@
 //! * Landlock: no filesystem access at all (nothing may be opened, created,
 //!   executed or truncated), no TCP bind/connect, no abstract-socket or
 //!   signal scope outside the process. Best effort: older kernels apply what
-//!   they support and the result is logged.
+//!   they support and the enforcement status is returned so the caller logs
+//!   it (at `info` when `FullyEnforced`, `warn` otherwise).
 //! * seccomp-bpf: an allowlist of the syscalls a current-thread Tokio runtime
-//!   needs to accept connections, write to them and keep time. Anything else
-//!   kills the process (`strict`) or is only logged by the kernel (`log`, for
-//!   finding a missing syscall on a new libc or kernel).
+//!   needs to accept connections, write to them and keep time, applied across
+//!   all threads via `SECCOMP_FILTER_FLAG_TSYNC`. Anything else kills the
+//!   process (`strict`) or is only logged by the kernel (`log`, for finding a
+//!   missing syscall on a new libc or kernel).
 //!
 //! tarssh never reads from a client socket, never opens files after start-up
 //! and never makes outbound connections, so the allowlist is short.
 
 use std::collections::BTreeMap;
 use std::convert::TryInto;
+use std::fmt;
 
 use landlock::{
-    Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr, Scope, ABI,
+    Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetStatus,
+    Scope, ABI,
 };
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule};
 
@@ -28,6 +32,77 @@ pub enum Mode {
     Log,
     /// No Linux sandbox
     Off,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Mode::Strict => f.write_str("strict"),
+            Mode::Log => f.write_str("log"),
+            Mode::Off => f.write_str("off"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockStatus {
+    Off,
+    FullyEnforced,
+    PartiallyEnforced,
+    NotEnforced,
+}
+
+impl fmt::Display for LandlockStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LandlockStatus::Off => f.write_str("off"),
+            LandlockStatus::FullyEnforced => f.write_str("FullyEnforced"),
+            LandlockStatus::PartiallyEnforced => f.write_str("PartiallyEnforced"),
+            LandlockStatus::NotEnforced => f.write_str("NotEnforced"),
+        }
+    }
+}
+
+impl From<RulesetStatus> for LandlockStatus {
+    fn from(status: RulesetStatus) -> Self {
+        match status {
+            RulesetStatus::FullyEnforced => LandlockStatus::FullyEnforced,
+            RulesetStatus::PartiallyEnforced => LandlockStatus::PartiallyEnforced,
+            RulesetStatus::NotEnforced => LandlockStatus::NotEnforced,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub mode: Mode,
+    pub landlock: LandlockStatus,
+    pub seccomp: &'static str,
+}
+
+impl Status {
+    /// Returns true when the requested sandbox is fully enforced (or disabled).
+    pub fn is_fully_enforced(&self) -> bool {
+        self.mode == Mode::Off || self.landlock == LandlockStatus::FullyEnforced
+    }
+
+    pub fn format_text(&self) -> String {
+        if self.mode == Mode::Off {
+            "sandbox, off".into()
+        } else {
+            format!(
+                "sandbox, mode: {}, landlock: {}, seccomp: {}",
+                self.mode, self.landlock, self.seccomp
+            )
+        }
+    }
+
+    pub fn format_kv(&self) -> String {
+        format!(
+            "SANDBOX mode={} landlock={} seccomp={}",
+            self.mode, self.landlock, self.seccomp
+        )
+    }
 }
 
 /// Syscalls tarssh needs after start-up, as numbers for the architecture
@@ -105,10 +180,11 @@ fn seccomp(mode: Mode) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp: {}", e))
+    // Apply across all threads via SECCOMP_FILTER_FLAG_TSYNC for defense-in-depth.
+    seccompiler::apply_filter_all_threads(&prog).map_err(|e| format!("seccomp: {}", e))
 }
 
-fn landlock() -> Result<String, String> {
+fn landlock() -> Result<LandlockStatus, String> {
     let abi = ABI::V6;
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
@@ -118,23 +194,26 @@ fn landlock() -> Result<String, String> {
         .and_then(|r| r.create())
         .and_then(|r| r.restrict_self())
         .map_err(|e| format!("landlock: {}", e))?;
-    Ok(format!("{:?}", status.ruleset))
+    Ok(status.ruleset.into())
 }
 
-/// Apply the sandbox. Returns a one-line summary for the log, or an error
+/// Apply the sandbox. Returns the enforcement status for logging, or an error
 /// (the caller exits: a requested sandbox that can't be applied is fatal).
-pub fn apply(mode: Mode) -> Result<String, String> {
+pub fn apply(mode: Mode) -> Result<Status, String> {
     if mode == Mode::Off {
-        return Ok("off".into());
+        return Ok(Status {
+            mode,
+            landlock: LandlockStatus::Off,
+            seccomp: "off",
+        });
     }
     let ll = landlock()?;
     seccomp(mode)?;
-    Ok(format!(
-        "mode: {:?}, landlock: {}, seccomp: {}",
+    Ok(Status {
         mode,
-        ll,
-        if mode == Mode::Log { "log" } else { "kill" }
-    ))
+        landlock: ll,
+        seccomp: if mode == Mode::Log { "log" } else { "kill" },
+    })
 }
 
 #[cfg(test)]
@@ -163,5 +242,50 @@ mod tests {
         v.sort();
         v.dedup();
         assert_eq!(n, v.len());
+    }
+
+    #[test]
+    fn status_formatting_and_enforcement_check() {
+        let full = Status {
+            mode: Mode::Strict,
+            landlock: LandlockStatus::FullyEnforced,
+            seccomp: "kill",
+        };
+        assert!(full.is_fully_enforced());
+        assert_eq!(
+            full.format_kv(),
+            "SANDBOX mode=strict landlock=FullyEnforced seccomp=kill"
+        );
+        assert_eq!(
+            full.format_text(),
+            "sandbox, mode: strict, landlock: FullyEnforced, seccomp: kill"
+        );
+
+        let partial = Status {
+            mode: Mode::Strict,
+            landlock: LandlockStatus::PartiallyEnforced,
+            seccomp: "kill",
+        };
+        assert!(!partial.is_fully_enforced());
+        assert_eq!(
+            partial.format_kv(),
+            "SANDBOX mode=strict landlock=PartiallyEnforced seccomp=kill"
+        );
+
+        let none = Status {
+            mode: Mode::Strict,
+            landlock: LandlockStatus::NotEnforced,
+            seccomp: "kill",
+        };
+        assert!(!none.is_fully_enforced());
+
+        let off = Status {
+            mode: Mode::Off,
+            landlock: LandlockStatus::Off,
+            seccomp: "off",
+        };
+        assert!(off.is_fully_enforced());
+        assert_eq!(off.format_kv(), "SANDBOX mode=off landlock=off seccomp=off");
+        assert_eq!(off.format_text(), "sandbox, off");
     }
 }
